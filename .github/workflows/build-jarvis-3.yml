@@ -3,7 +3,9 @@ name: Build JARVIS 3.0 APK
 on:
   workflow_dispatch:
   push:
-    branches: [ main, master ]
+    branches:
+      - main
+      - master
     paths:
       - 'Jarvis-3.0-project.zip'
       - '.github/workflows/build-jarvis-3.yml'
@@ -13,22 +15,29 @@ permissions:
 
 jobs:
   build:
+    name: Build JARVIS 3.0
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 45
+
     steps:
-      - name: Checkout repository
+      - name: Check out repository
         uses: actions/checkout@v4
 
       - name: Verify and extract project ZIP
         shell: bash
         run: |
           set -euo pipefail
-          test -f Jarvis-3.0-project.zip || { echo 'Missing Jarvis-3.0-project.zip in repository root'; exit 1; }
+          ZIP="$GITHUB_WORKSPACE/Jarvis-3.0-project.zip"
+          test -s "$ZIP" || { echo "::error::Upload Jarvis-3.0-project.zip to the repository root."; exit 1; }
           mkdir -p "$RUNNER_TEMP/jarvis-source"
-          unzip -q Jarvis-3.0-project.zip -d "$RUNNER_TEMP/jarvis-source"
-          test -f "$RUNNER_TEMP/jarvis-source/Jarvis/settings.gradle.kts"
-          test -f "$RUNNER_TEMP/jarvis-source/Jarvis/app/build.gradle.kts"
-          test -f "$RUNNER_TEMP/jarvis-source/Jarvis/app/src/main/AndroidManifest.xml"
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/jarvis-source"
+          PROJECT="$RUNNER_TEMP/jarvis-source/Jarvis"
+          test -f "$PROJECT/settings.gradle.kts"
+          test -f "$PROJECT/build.gradle.kts"
+          test -f "$PROJECT/app/build.gradle.kts"
+          test -f "$PROJECT/app/src/main/AndroidManifest.xml"
+          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
+          echo "Project ZIP extracted and required Gradle files found."
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -40,17 +49,37 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          SDK_ROOT="$RUNNER_TEMP/android-sdk"
-          mkdir -p "$SDK_ROOT/cmdline-tools" "$RUNNER_TEMP/cmdline-tools-unpack"
-          curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o "$RUNNER_TEMP/cmdline-tools.zip"
-          unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$RUNNER_TEMP/cmdline-tools-unpack"
-          mv "$RUNNER_TEMP/cmdline-tools-unpack/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" --licenses >/dev/null
-          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          SDK="$RUNNER_TEMP/android-sdk"
+          mkdir -p "$SDK/cmdline-tools"
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 \
+            "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" \
+            -o android-commandline-tools.zip
+          mkdir -p cmdline-tools-unpack
+          unzip -q android-commandline-tools.zip -d cmdline-tools-unpack
+          mv cmdline-tools-unpack/cmdline-tools "$SDK/cmdline-tools/latest"
+          {
+            echo "ANDROID_HOME=$SDK"
+            echo "ANDROID_SDK_ROOT=$SDK"
+            echo "$SDK/cmdline-tools/latest/bin"
+            echo "$SDK/platform-tools"
+          } >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK" > "$RUNNER_TEMP/jarvis-source/Jarvis/local.properties"
+
+      - name: Accept Android SDK licences
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+
+      - name: Install required Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
@@ -58,17 +87,18 @@ jobs:
           gradle-version: '8.9'
 
       - name: Build debug APK
+        shell: bash
         working-directory: ${{ runner.temp }}/jarvis-source/Jarvis
-        env:
-          ANDROID_SDK_ROOT: ${{ runner.temp }}/android-sdk
         run: gradle --no-daemon --stacktrace clean assembleDebug
 
       - name: Verify APK
         shell: bash
         run: |
-          APK="$RUNNER_TEMP/jarvis-source/Jarvis/app/build/outputs/apk/debug/app-debug.apk"
-          test -s "$APK"
+          set -euo pipefail
+          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK" || { echo "::error::APK was not generated."; exit 1; }
           ls -lh "$APK"
+          sha256sum "$APK"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -77,4 +107,3 @@ jobs:
           path: ${{ runner.temp }}/jarvis-source/Jarvis/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
-          
